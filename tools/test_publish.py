@@ -43,6 +43,8 @@ class Packages(unittest.TestCase):
         self.assertEqual(root, self.root)
         self.assertEqual(command, "dotnet")  # In particular, --package-only never calls gh OR git.
         self.assertEqual(args[0], "publish")
+        self.assertEqual(args[args.index("--self-contained") + 1], "true")
+        self.assertIn("-p:PublishTrimmed=true", args)
         src = args[1].parent
         self.assertIn("<Version>" + VERSION + "</Version>", args[1].read_text())
         self.assertIn('version="' + VERSION + '.0"', (src / "app.manifest").read_text())

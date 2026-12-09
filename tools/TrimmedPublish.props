@@ -1,0 +1,19 @@
+<Project>
+  <PropertyGroup>
+    <!-- Trim the runtime and libraries that opt in. Keep reflection-bound application
+         models, Avalonia bindings, and the updater's private handoff record intact. -->
+    <TrimMode>partial</TrimMode>
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+    <BuiltInComInteropSupport Condition="$(RuntimeIdentifier.StartsWith('win-'))">true</BuiltInComInteropSupport>
+    <TrimmerRemoveSymbols>true</TrimmerRemoveSymbols>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <!-- SkiaSharp and HarfBuzz ship native PDBs as runtime assets. ILLink only
+       removes managed symbols. Exclude these before the SDK builds both the
+       publish file list and .deps.json, not by deleting files after publish. -->
+  <Target Name="ExcludeNativeDebugSymbols" AfterTargets="ResolvePackageAssets">
+    <ItemGroup>
+      <NativeCopyLocalItems Remove="@(NativeCopyLocalItems)" Condition="'%(NativeCopyLocalItems.Extension)' == '.pdb' Or '%(NativeCopyLocalItems.Extension)' == '.dbg'" />
+    </ItemGroup>
+  </Target>
+</Project>

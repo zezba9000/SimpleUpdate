@@ -131,7 +131,7 @@ def package(root, app, version, rid, work, destination):
     program = install / "Contents" / "MacOS" if bundle else install
     program.mkdir(parents=True)
     run(root, "dotnet", "publish", root / app / (app + ".csproj"), "-c", "Release", "-r", rid,
-        "--self-contained", "true", "--artifacts-path", work / "sdk", "-p:DebugType=None", "-o", program)
+        "--self-contained", "true", "--artifacts-path", work / "sdk", "-p:PublishTrimmed=true", "-o", program)
     if bundle:
         resources = install / "Contents" / "Resources"
         resources.mkdir(exist_ok=True)
