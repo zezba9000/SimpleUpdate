@@ -1,3 +1,5 @@
 <Solution>
+  <Project Path="SimpleUpdate.InstallTests/SimpleUpdate.InstallTests.csproj" />
+  <Project Path="SimpleUpdate.ReleaseTests/SimpleUpdate.ReleaseTests.csproj" />
   <Project Path="SimpleUpdate/SimpleUpdate.csproj" />
 </Solution>
