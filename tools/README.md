@@ -5,8 +5,8 @@ Run the app's `publish_to_github.bat` (Windows) or `publish_to_github.sh` (POSIX
 ## Commands
 
 ```text
-publish_to_github.bat VERSION [--package-only [RID]]
-sh publish_to_github.sh VERSION [--package-only [RID]]
+publish_to_github.bat VERSION [--package-only [RID] | --upload-only]
+sh publish_to_github.sh VERSION [--package-only [RID] | --upload-only]
 ```
 
 `VERSION` is a stable `MAJOR.MINOR.PATCH`, e.g. `1.2.3`, without `v`, leading zeroes, or a prerelease suffix. Components must fit the .NET assembly version range (0–65534).
@@ -18,6 +18,8 @@ sh publish_to_github.sh 1.2.3 --package-only linux-x64
 sh publish_to_github.sh 1.2.3 --package-only
 # Build the entire set and publish it
 sh publish_to_github.sh 1.2.3
+# Retry the upload from the completed all/ directory without rebuilding
+sh publish_to_github.sh 1.2.3 --upload-only
 ```
 
 All three apps support `win-x64`, `win-x86`, `linux-x64`, `linux-arm64`, `osx-x64` and `osx-arm64`. SimpleShare also supports `win-arm64`. A single RID is accepted **only** after `--package-only`.
@@ -26,7 +28,7 @@ Install Python 3.7 or later (standard library only; use a maintained Python vers
 
 ## What gets built
 
-Both modes update the version in the app `.csproj`, `simpleupdate.json` beside the executable, Windows `app.manifest` (`VERSION.0`), and both SimpleSync `build/Info.plist` version fields. The edits stay in the app checkout for review, including after a build failure. No commit, push or branch change is performed.
+Modes that build archives update the version in the app `.csproj`, `simpleupdate.json` beside the executable, Windows `app.manifest` (`VERSION.0`), and both SimpleSync `build/Info.plist` version fields. The edits stay in the app checkout for review, including after a build failure. No commit, push or branch change is performed.
 
 Each RID gets a fresh self-contained Release publish, including fresh SDK intermediates. Both the ZIP publisher and the apps' local publish scripts use `TrimmedPublish.props`: partial .NET trimming removes unused runtime code while preserving reflection-based app models, and debug symbol files are excluded. ZIPs are under the app's `artifacts/publish/releases/vVERSION/all/`, or `.../vVERSION/RID/` for a single-RID test. A failed build does not replace the previous successful set. Outputs from a single-RID test never become release inputs.
 
@@ -34,11 +36,15 @@ Each asset is exactly `App-RID.zip`. Flat ZIPs have the apphost, config and `sim
 
 ## GitHub publication and retries
 
-For publication, install Git and the GitHub CLI (`gh`) and authenticate with write access to releases and tags in the public repository named by `simpleupdate.json`. The binaries are built from the current local files. The script targets the app's `HEAD` for the release tag; GitHub must already have that commit. It does **not** commit or push source changes. If you want the tagged source tree to include the stamped version, run package-only first and commit and push that version bump before publishing.
+For publication, install Git and the [GitHub CLI](https://cli.github.com/) (Windows: `winget install --id GitHub.cli --exact`). The publishing account needs write access to releases and tags in the public repository named by `simpleupdate.json`.
+
+The publisher uses `gh`’s existing login. If it is missing or stale, the publisher asks Git’s configured HTTPS credential helper for the target GitHub repository without prompting (for example, Git Credential Manager on Windows). A working Git credential is used only for this run; it does not change `gh auth status` in your shell. If neither login works, run `gh auth login --hostname github.com`. An explicit `GH_TOKEN` or `GITHUB_TOKEN` takes precedence: if it is rejected, replace or unset it before retrying.
+
+The publisher checks CLI availability, authentication and repository visibility before changing version files or starting a build. The binaries are built from the current local files. The script targets the app's `HEAD` for the release tag; GitHub must already have that commit. It does **not** commit or push source changes. If you want the source tag itself to include the stamped version, run package-only first and commit and push that version bump before publishing.
 
 Publication builds all ZIPs, checks any existing tag, then creates a draft `vVERSION` against the app commit. The script uploads the expected assets, verifies GitHub's full asset set, sizes and SHA-256 digests, then publishes the draft as a stable, latest release.
 
-If upload or verification fails, the release stays a draft. Rerun the same command against the same app commit to replace incomplete draft assets and retry. A published release, conflicting tag, foreign draft, or unexpected draft asset is not overwritten or deleted. If the final response was lost, check whether the release is already public before retrying. Do not run simultaneous publishers for the same app/version.
+If upload or verification fails, the release stays a draft. From the same app commit, retry with `VERSION --upload-only` to use the ZIPs in `artifacts/publish/releases/vVERSION/all/`. This checks that every expected archive is present and readable and contains the requested app, repository and version, without stamping or rebuilding anything. A published release, conflicting tag, foreign draft, or unexpected draft asset is not overwritten or deleted. If the final response was lost, check whether the release is already public before retrying. Do not run simultaneous publishers for the same app/version.
 
 ## Offline publisher tests
 

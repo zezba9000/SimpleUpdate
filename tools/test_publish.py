@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import plistlib
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -109,10 +110,115 @@ class Packages(unittest.TestCase):
 
     def test_invalid_args_before_any_side_effect(self):
         for args in ([], ["v1.2.3"], ["1.0"], ["1.0.1-alpha"], ["01.1.0"], ["65535.0.1"],
-                     [VERSION, "win-x64"], [VERSION, "--package-only", "win-arm64"]):
+                     [VERSION, "win-x64"], [VERSION, "--package-only", "win-arm64"],
+                     [VERSION, "--upload-only", "win-x64"]):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 publish.main("SimpleChat", self.root, args)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_missing_gh_stops_before_stamping_or_building(self):
+        self.fixture("SimpleChat")
+        with patch.object(shutil, "which", return_value=None), patch.dict(publish.os.environ, {"ProgramFiles": str(self.root)}), \
+                patch.object(publish, "build_assets") as build, patch.object(publish, "metadata") as stamp:
+            with self.assertRaisesRegex(ValueError, r"GitHub CLI \(gh\) was not found"):
+                publish.main("SimpleChat", self.root, [VERSION])
+            build.assert_not_called()
+            stamp.assert_not_called()
+
+    def test_existing_tag_at_other_commit_stops_before_build(self):
+        self.fixture("SimpleChat")
+        refs = [{"ref": "refs/tags/v" + VERSION, "object": {"type": "commit", "sha": "old"}}]
+        with patch.object(publish, "github_client", return_value=lambda *args: json.dumps(refs)), \
+                patch.object(publish, "run", return_value="new"), patch.object(publish, "metadata") as stamp, \
+                patch.object(publish, "build_assets") as build:
+            with self.assertRaisesRegex(ValueError, "points to old, not new"):
+                publish.main("SimpleChat", self.root, [VERSION])
+            build.assert_not_called()
+            stamp.assert_not_called()
+
+    def test_github_preflight_reports_login_or_repository_problem(self):
+        with patch.dict(publish.os.environ, {}, clear=True), patch.object(shutil, "which", return_value="gh"), \
+                patch.object(publish, "git_https_token", return_value=None) as saved, patch.object(publish, "run") as run:
+            run.side_effect = subprocess.CalledProcessError(1, ["gh", "auth", "status"])
+            with self.assertRaisesRegex(ValueError, "gh auth login"):
+                publish.github_client(self.root, "example/SimpleChat")
+            saved.assert_called_once_with(self.root, "example/SimpleChat")
+            saved.reset_mock()
+            run.side_effect = ["ok", "PRIVATE"]
+            with self.assertRaisesRegex(ValueError, "public repository"):
+                publish.github_client(self.root, "example/SimpleChat")
+            saved.assert_not_called()
+
+    def test_saved_git_credential_only_reaches_gh_child_processes(self):
+        error = subprocess.CalledProcessError(1, ["gh", "auth", "status"])
+
+        def fake_gh(root, exe, *args, **kwargs):
+            self.assertEqual(exe, "gh")
+            self.assertNotIn("GH_TOKEN", publish.os.environ)
+            self.assertNotIn("fixture-token", args)
+            if kwargs["env"].get("GH_TOKEN") != "fixture-token":
+                raise error
+            return "PUBLIC" if args[0] == "repo" else "ok"
+
+        with patch.dict(publish.os.environ, {}, clear=True), patch.object(shutil, "which", return_value="gh"), \
+                patch.object(publish, "git_https_token", return_value="fixture-token"), \
+                patch.object(publish, "run", side_effect=fake_gh):
+            gh = publish.github_client(self.root, "example/SimpleChat")
+            self.assertEqual(gh("api", "user"), "ok")
+        with patch.dict(publish.os.environ, {}, clear=True), patch.object(shutil, "which", return_value="gh"), \
+                patch.object(publish, "git_https_token", return_value="invalid"), \
+                patch.object(publish, "run", side_effect=error):
+            with self.assertRaisesRegex(ValueError, "gh auth login"):
+                publish.github_client(self.root, "example/SimpleChat")
+
+    def test_invalid_explicit_token_never_switches_identity(self):
+        for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+            with self.subTest(key=key), patch.dict(publish.os.environ, {key: "invalid"}, clear=True), \
+                    patch.object(shutil, "which", return_value="gh"), patch.object(publish, "git_https_token") as saved, \
+                    patch.object(publish, "run", side_effect=subprocess.CalledProcessError(1, ["gh"])):
+                with self.assertRaisesRegex(ValueError, "Replace or unset " + key):
+                    publish.github_client(self.root, "example/SimpleChat")
+                saved.assert_not_called()
+
+    def test_credential_lookup_requests_only_target_repo_without_prompting(self):
+        with patch.object(subprocess, "run") as invoke:
+            invoke.return_value = subprocess.CompletedProcess([], 0, stdout=b"username=test\r\npassword=a=b\r\n\r\n")
+            self.assertEqual(publish.git_https_token(self.root, "example/SimpleChat"), "a=b")
+            args, kwargs = invoke.call_args
+            self.assertEqual(args[0][-2:], ["credential", "fill"])
+            self.assertEqual(kwargs["input"], b"protocol=https\nhost=github.com\npath=example/SimpleChat.git\n\n")
+            self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(kwargs["env"]["GCM_INTERACTIVE"], "never")
+            invoke.return_value = subprocess.CompletedProcess([], 1, stdout=b"password=ignore\n")
+            self.assertIsNone(publish.git_https_token(self.root, "example/SimpleChat"))
+
+    def test_upload_existing_validates_complete_set_without_build_or_version_edits(self):
+        app = "SimpleSync"
+        self.fixture(app)
+        with patch.object(publish, "run", self.fake_dotnet):
+            publish.main(app, self.root, [VERSION, "--package-only"])
+        with patch.object(publish, "github_client"), patch.object(publish, "run", return_value="sha"), \
+                patch.object(publish, "build_assets") as build, patch.object(publish, "metadata") as stamp, \
+                patch.object(publish, "publish_release") as release:
+            publish.main(app, self.root, [VERSION, "--upload-only"])
+            assets = release.call_args[0][4]
+            self.assertEqual([p.name for p in assets], [f"{app}-{rid}.zip" for rid in publish.TARGETS[app]])
+            release.reset_mock()
+            assets[-1].unlink()
+            with self.assertRaisesRegex(ValueError, "Missing release archive"):
+                publish.main(app, self.root, [VERSION, "--upload-only"])
+            with zipfile.ZipFile(assets[-1], "w") as archive:
+                archive.writestr("simpleupdate.json", json.dumps({
+                    "app": app, "repository": "https://github.com/example/wrong", "version": VERSION}))
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                publish.main(app, self.root, [VERSION, "--upload-only"])
+            with zipfile.ZipFile(assets[-1], "w") as archive:
+                archive.write(self.root / app / "simpleupdate.json", "simpleupdate.json")
+            with self.assertRaisesRegex(ValueError, publish.MANIFEST):
+                publish.main(app, self.root, [VERSION, "--upload-only"])
+            build.assert_not_called()
+            stamp.assert_not_called()
+            release.assert_not_called()
 
     def test_config_selects_release_repo_and_preserves_other_project_edits(self):
         app = "SimpleSync"
@@ -138,16 +244,20 @@ class GitHubDraft(unittest.TestCase):
         self.tag_sha = None
         self.calls = []
         self.wrong_digest = False
-        self.private = False
         self.remote = []
 
     def gh(self, *args):
         self.calls.append(args[:2])
-        if args[:2] == ("repo", "view"):
-            return "PRIVATE" if self.private else "PUBLIC"
         if args[0] == "api":
             if args[1] == "--paginate":
                 return "42" if self.created else ""
+            if args[1] == "--method":
+                self.assertEqual(args[2:4], ("POST", "repos/example/SimpleChat/releases"))
+                self.assertIn("draft=true", args)
+                self.assertIn("target_commitish=appsha", args)
+                self.notes = next(arg[5:] for arg in args if arg.startswith("body="))
+                self.created = True
+                return "42"
             if "matching-refs/" in args[1]:
                 return json.dumps([{"ref": "refs/tags/v" + VERSION, "object": {"type": "tag", "sha": "annotated"}}]
                                   if self.tag_sha else [])
@@ -158,12 +268,7 @@ class GitHubDraft(unittest.TestCase):
             self.assertTrue(args[1].endswith("/releases/42"))
             return json.dumps({"draft": not self.public, "prerelease": False, "tag_name": "v" + VERSION,
                                "target_commitish": "appsha", "body": self.notes, "assets": self.remote})
-        if args[:2] == ("release", "create"):
-            self.assertIn("--draft", args)
-            self.assertEqual(args[args.index("--target") + 1], "appsha")
-            self.created = True
-            self.notes = args[args.index("--notes") + 1]
-        elif args[:2] == ("release", "upload"):
+        if args[:2] == ("release", "upload"):
             self.assertFalse(self.public)
             self.assertEqual(args[-1], self.asset)
             self.remote = [{"name": self.asset.name, "size": self.asset.stat().st_size, "state": "uploaded",
@@ -185,16 +290,13 @@ class GitHubDraft(unittest.TestCase):
         self.wrong_digest = False
         self.release()
         self.assertTrue(self.public)
-        self.assertEqual(self.calls.count(("release", "create")), 1)
+        self.assertEqual(self.calls.count(("api", "--method")), 1)
+        self.assertEqual(self.calls.count(("api", "--paginate")), 2)  # One lookup per run, none after creation.
         with self.assertRaisesRegex(ValueError, "published"):
             self.release()
         self.assertEqual(self.calls.count(("release", "upload")), 2)
 
-    def test_reject_conflicting_tag_and_private_repo(self):
-        self.private = True
-        with self.assertRaisesRegex(ValueError, "public repository"):
-            self.release()
-        self.private = False
+    def test_reject_conflicting_tag(self):
         self.tag_sha = "different"
         with self.assertRaisesRegex(ValueError, "Existing tag"):
             self.release()

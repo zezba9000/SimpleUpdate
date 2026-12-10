@@ -22,16 +22,22 @@ def fail(message):
     raise ValueError(message)
 
 
-def run(cwd, *args, capture=False, env=None):
-    result = subprocess.run([str(a) for a in args], cwd=str(cwd), check=True,
-                            stdout=subprocess.PIPE if capture else None, env=env)
+def run(cwd, *args, capture=False, env=None, quiet_errors=False):
+    try:
+        result = subprocess.run([str(a) for a in args], cwd=str(cwd), check=True,
+                                stdout=subprocess.PIPE if capture else None, env=env,
+                                stderr=subprocess.DEVNULL if quiet_errors else None)
+    except FileNotFoundError as e:
+        fail(f"Could not start '{args[0]}' in '{cwd}': {e}")
     if capture:
         return result.stdout.decode("utf-8")
 
 
 def options(app, args):
-    usage = "Usage: publish_to_github VERSION [--package-only [RID]]"
-    if not (1 <= len(args) <= 3) or (len(args) > 1 and args[1] != "--package-only"):
+    usage = "Usage: publish_to_github VERSION [--package-only [RID] | --upload-only]"
+    if not (1 <= len(args) <= 3) or (len(args) > 1 and args[1] not in ("--package-only", "--upload-only")):
+        fail(usage)
+    if len(args) == 3 and args[1] != "--package-only":
         fail(usage)
     version = args[0]
     if not re.fullmatch(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}", version
@@ -39,7 +45,7 @@ def options(app, args):
         fail("VERSION must be MAJOR.MINOR.PATCH (decimal assembly version components 0..65534).")
     if len(args) == 3 and args[2] not in TARGETS[app]:
         fail("Supported RIDs: " + ", ".join(TARGETS[app]))
-    return version, len(args) > 1, (args[2],) if len(args) == 3 else TARGETS[app]
+    return version, args[1] if len(args) > 1 else "publish", (args[2],) if len(args) == 3 else TARGETS[app]
 
 
 def replace_field(text, pattern, value, field):
@@ -202,26 +208,112 @@ def digest(path):
     return "sha256:" + sha.hexdigest()
 
 
+def git_https_token(root, slug):
+    # Ask the configured helper for this repository only. Never open a login prompt,
+    # put a token in argv, print the credential record, or store a second copy.
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    for key in ("GIT_ASKPASS", "SSH_ASKPASS"):
+        env.pop(key, None)
+    try:
+        result = subprocess.run(
+            ["git", "-c", "core.askPass=", "-c", "credential.interactive=false", "credential", "fill"],
+            cwd=str(root), env=env, input=f"protocol=https\nhost=github.com\npath={slug}.git\n\n".encode("ascii"),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        for line in result.stdout.splitlines():
+            if line.startswith(b"password="):
+                return line[len(b"password="):].decode("utf-8")
+    return None
+
+
+def github_client(root, slug):
+    executable = shutil.which("gh")
+    if not executable and os.name == "nt" and os.environ.get("ProgramFiles"):
+        # A shell that predates the MSI install may still have the old PATH.
+        installed = Path(os.environ["ProgramFiles"]) / "GitHub CLI" / "gh.exe"
+        if installed.is_file():
+            executable = str(installed)
+    if not executable:
+        fail("GitHub CLI (gh) was not found. Install it from https://cli.github.com/ "
+             "(Windows: winget install --id GitHub.cli --exact), then run 'gh auth login'. "
+             "Use --package-only to build without GitHub.")
+    env = dict(os.environ, GH_HOST="github.com", GH_PROMPT_DISABLED="1")
+
+    def gh(*args):
+        return run(root, executable, *args, capture=True, env=env)
+
+    def authenticated():
+        try:
+            run(root, executable, "auth", "status", "--hostname", "github.com", "--active",
+                capture=True, env=env, quiet_errors=True)
+            return True
+        except subprocess.CalledProcessError:
+            return False
+
+    if not authenticated():
+        explicit = next((name for name in ("GH_TOKEN", "GITHUB_TOKEN") if env.get(name)), None)
+        if explicit:
+            fail(f"GitHub CLI could not authenticate using {explicit}. Replace or unset {explicit} "
+                 "and retry; an explicit token takes precedence over saved credentials.")
+        token = git_https_token(root, slug)
+        if token:
+            env["GH_TOKEN"] = token  # Scoped to this publisher's gh invocations, not the shell.
+        if not token or not authenticated():
+            fail("Neither GitHub CLI nor Git's saved HTTPS credential could authenticate for github.com. "
+                 "Run 'gh auth login --hostname github.com' or supply GH_TOKEN, then retry.")
+    if gh("repo", "view", slug, "--json", "visibility", "--jq", ".visibility").strip() != "PUBLIC":
+        fail("The updater requires a public repository: " + slug)
+    return gh
+
+
+def existing_assets(root, app, version, slug):
+    folder = root / "artifacts" / "publish" / "releases" / ("v" + version) / "all"
+    assets = []
+    for rid in TARGETS[app]:
+        path = folder / f"{app}-{rid}.zip"
+        if not path.is_file():
+            fail(f"Missing release archive: {path}. Build the complete set with --package-only first.")
+        bundle = app + ".app/" if app == "SimpleSync" and rid.startswith("osx-") else ""
+        prefix = bundle + "Contents/MacOS/" if bundle else ""
+        try:
+            with zipfile.ZipFile(path) as archive:
+                packaged_slug = check_config(app, archive.read(prefix + "simpleupdate.json").decode("utf-8-sig"), version)
+                if packaged_slug != slug:
+                    fail(f"Repository in {path.name} does not match the app checkout.")
+                archive.getinfo(bundle + MANIFEST)
+                archive.getinfo(prefix + app + (".exe" if rid.startswith("win-") else ""))
+                bad_entry = archive.testzip()
+                if bad_entry is not None:
+                    fail(f"Corrupt entry in {path.name}: {bad_entry}")
+        except (KeyError, zipfile.BadZipFile) as e:
+            fail(f"Invalid release archive {path}: {e}")
+        assets.append(path)
+    return assets
+
+
+def check_tag(slug, tag, app_sha, gh):
+    repo = "repos/" + slug
+    refs = json.loads(gh("api", repo + "/git/matching-refs/tags/" + tag))
+    for ref in refs:
+        if ref["ref"] != "refs/tags/" + tag:
+            continue
+        target = ref["object"]
+        while target["type"] == "tag":  # An annotated tag names a tag object, not its commit.
+            target = json.loads(gh("api", repo + "/git/tags/" + target["sha"]))["object"]
+        if target["type"] != "commit" or target["sha"] != app_sha:
+            fail(f"Existing tag {tag} in {slug} points to {target['sha']}, not {app_sha}. "
+                 "Choose a new version to publish different source.")
+
+
 def publish_release(app, version, slug, app_sha, assets, gh):
     repo = "repos/" + slug
     tag = "v" + version
-    if gh("repo", "view", slug, "--json", "visibility", "--jq", ".visibility").strip() != "PUBLIC":
-        fail("The updater requires a public repository: " + slug)
     marker = f"<!-- SimpleUpdate {app} {tag} {app_sha} -->"
     notes = (f"{app} {tag}\n\nPackaged from the local checkouts with version `{version}`. "
              f"App tag base: [{app_sha[:12]}](https://github.com/{slug}/commit/{app_sha}).\n\n{marker}")
     names = {path.name for path in assets}
-
-    def check_tag():
-        refs = json.loads(gh("api", repo + "/git/matching-refs/tags/" + tag))
-        for ref in refs:
-            if ref["ref"] != "refs/tags/" + tag:
-                continue
-            target = ref["object"]
-            while target["type"] == "tag":  # An annotated tag names a tag object, not its commit.
-                target = json.loads(gh("api", repo + "/git/tags/" + target["sha"]))["object"]
-            if target["type"] != "commit" or target["sha"] != app_sha:
-                fail(f"Existing tag {tag} does not point to the source used for this build.")
 
     def draft(release_id, require_complete=False):
         data = json.loads(gh("api", repo + "/releases/" + release_id))
@@ -238,7 +330,7 @@ def publish_release(app, version, slug, app_sha, assets, gh):
                         or item.get("digest") != digest(path)):
                     fail("Missing or incorrect draft asset: " + path.name)
 
-    check_tag()
+    check_tag(slug, tag, app_sha, gh)
     # Unlike treating a failed `release view` as "not found", a failed lookup never triggers creation.
     def release_id():
         return gh("api", "--paginate", repo + "/releases?per_page=100", "--jq",
@@ -246,28 +338,36 @@ def publish_release(app, version, slug, app_sha, assets, gh):
 
     existing = release_id()
     if not existing:
-        gh("release", "create", tag, "--repo", slug, "--target", app_sha, "--draft", "--title", tag, "--notes", notes)
-        existing = release_id()
+        # GitHub's list index may not show a just-created draft yet. The creation
+        # response contains the authoritative ID; don't query that list a second time.
+        existing = gh("api", "--method", "POST", repo + "/releases", "-f", "tag_name=" + tag,
+                      "-f", "target_commitish=" + app_sha, "-f", "name=" + tag,
+                      "-f", "body=" + notes, "-F", "draft=true", "--jq", ".id").strip()
     if not existing.isdecimal():
         fail(f"Could not identify a unique draft release for {tag}.")
     draft(existing)
     gh("release", "upload", tag, "--repo", slug, "--clobber", *assets)
     draft(existing, require_complete=True)
-    check_tag()
+    check_tag(slug, tag, app_sha, gh)
     gh("release", "edit", tag, "--repo", slug, "--draft=false", "--prerelease=false", "--latest")
     print(f"Published https://github.com/{slug}/releases/tag/{tag}")
 
 
 def main(app, root, args):
-    version, local_only, rids = options(app, args)
-    metadata(root, app, version)
-    if not local_only:
-        slug = check_config(app, (root / app / "simpleupdate.json").read_text(encoding="utf-8-sig"), version)
+    version, mode, rids = options(app, args)
+    if mode != "--package-only":
+        slug = check_config(app, (root / app / "simpleupdate.json").read_text(encoding="utf-8-sig"))
+        gh = github_client(root, slug)
         app_sha = run(root, "git", "rev-parse", "HEAD", capture=True).strip()
-    assets = build_assets(root, app, version, rids)
-    if not local_only:
-        env = dict(os.environ, GH_HOST="github.com", GH_PROMPT_DISABLED="1")
-        publish_release(app, version, slug, app_sha, assets, lambda *args: run(root, "gh", *args, capture=True, env=env))
+        if mode == "publish":
+            check_tag(slug, "v" + version, app_sha, gh)
+    if mode == "--upload-only":
+        assets = existing_assets(root, app, version, slug)
+    else:
+        metadata(root, app, version)
+        assets = build_assets(root, app, version, rids)
+    if mode != "--package-only":
+        publish_release(app, version, slug, app_sha, assets, gh)
 
 
 if __name__ == "__main__":
