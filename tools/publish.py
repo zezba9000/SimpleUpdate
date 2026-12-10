@@ -13,8 +13,8 @@ import tempfile
 import zipfile
 
 
-COMMON = ("win-x64", "win-x86", "osx-x64", "osx-arm64", "linux-x64", "linux-arm64")
-TARGETS = {"SimpleChat": COMMON, "SimpleShare": COMMON + ("win-arm64",), "SimpleSync": COMMON}
+COMMON = ("win-x64", "win-x86", "win-arm64", "osx-x64", "osx-arm64", "linux-x64", "linux-arm64")
+TARGETS = dict.fromkeys(("SimpleChat", "SimpleShare", "SimpleSync"), COMMON)
 MANIFEST = "simpleupdate.files.json"
 
 

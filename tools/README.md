@@ -22,7 +22,7 @@ sh publish_to_github.sh 1.2.3
 sh publish_to_github.sh 1.2.3 --upload-only
 ```
 
-All three apps support `win-x64`, `win-x86`, `linux-x64`, `linux-arm64`, `osx-x64` and `osx-arm64`. SimpleShare also supports `win-arm64`. A single RID is accepted **only** after `--package-only`.
+All three apps support `win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64` and `osx-arm64`. A single RID is accepted **only** after `--package-only`. For example, `publish_to_github.bat 1.2.3 --package-only win-arm64` builds only the Windows ARM64 release ZIP without uploading it.
 
 Install Python 3.7 or later (standard library only; use a maintained Python version) and a .NET SDK that builds `net10.0` with `dotnet publish`. The Windows wrapper looks for `py -3`, then `python3`; the shell wrapper uses `python3`. Set `SIMPLEUPDATE_PYTHON` to an interpreter executable path to override either. NuGet must have the app dependencies and self-contained runtime packs for the selected RIDs cached or available from a feed. Package-only does not invoke Git or `gh`; once the dependencies are cached it also works with a local-only NuGet source.
 
@@ -48,4 +48,4 @@ If upload or verification fails, the release stays a draft. From the same app co
 
 ## Offline publisher tests
 
-From `SimpleUpdate`, run `python3 -B tools/test_publish.py` (`py -3 -B tools\test_publish.py` on Windows). These tests use disposable fixtures for all 19 assets and an in-memory GitHub CLI stand-in. They exercise version changes, manifest ownership, ZIP layout, execute modes, failed builds, digest mismatch, draft retries, and refusal to overwrite a public release. No real release is contacted or created.
+From `SimpleUpdate`, run `python3 -B tools/test_publish.py` (`py -3 -B tools\test_publish.py` on Windows). These tests use disposable fixtures for all 21 assets and an in-memory GitHub CLI stand-in. They exercise version changes, manifest ownership, ZIP layout, execute modes, failed builds, digest mismatch, draft retries, and refusal to overwrite a public release. No real release is contacted or created.

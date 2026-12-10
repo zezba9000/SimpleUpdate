@@ -59,11 +59,11 @@ class Packages(unittest.TestCase):
         shutil.copyfile(src / "simpleupdate.json", out / "simpleupdate.json")
 
     def test_matrix(self):
-        common = set("win-x64 win-x86 linux-x64 linux-arm64 osx-x64 osx-arm64".split())
+        targets = set("win-x64 win-x86 win-arm64 linux-x64 linux-arm64 osx-x64 osx-arm64".split())
         for app in ("SimpleChat", "SimpleShare", "SimpleSync"):
             self.fixture(app)
-            targets = common | ({"win-arm64"} if app == "SimpleShare" else set())
             self.assertEqual(set(publish.TARGETS[app]), targets)
+            self.assertEqual(publish.options(app, [VERSION, "--package-only", "win-arm64"])[2], ("win-arm64",))
             with patch.object(publish, "run", self.fake_dotnet):
                 publish.main(app, self.root, [VERSION, "--package-only"])
             folder = self.root / "artifacts" / "publish" / "releases" / ("v" + VERSION) / "all"
@@ -110,7 +110,7 @@ class Packages(unittest.TestCase):
 
     def test_invalid_args_before_any_side_effect(self):
         for args in ([], ["v1.2.3"], ["1.0"], ["1.0.1-alpha"], ["01.1.0"], ["65535.0.1"],
-                     [VERSION, "win-x64"], [VERSION, "--package-only", "win-arm64"],
+                     [VERSION, "win-x64"], [VERSION, "--package-only", "win-arm"],
                      [VERSION, "--upload-only", "win-x64"]):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 publish.main("SimpleChat", self.root, args)
